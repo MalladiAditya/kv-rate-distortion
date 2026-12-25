@@ -10,6 +10,15 @@ from typing import Any, Callable
 
 import torch
 
+# Python 3.13 removed stdlib `pipes` (PEP 594), which older `fire` imports via `kvpress`.
+if "pipes" not in sys.modules:
+    try:
+        import pipes  # noqa: F401
+    except ModuleNotFoundError:
+        import shlex
+
+        sys.modules["pipes"] = shlex
+
 
 RETRIEVAL_CONTEXT = (
     "System telemetry log archive.\n"
