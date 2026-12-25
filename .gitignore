@@ -5,9 +5,10 @@ __pycache__/
 venv/
 .ipynb_checkpoints/
 rust_core/target/
-data/raw/*.pt
-data/raw/*.npz
-data/raw/*.safetensors
+*.pt
+*.npz
+*.safetensors
+*.pdf
 results/*.png
 results/*.json
 .DS_Store
