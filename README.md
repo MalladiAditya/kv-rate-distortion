@@ -16,16 +16,19 @@ H:\kv-rate-distortion\
 │   └── 01_kvpress_dump.ipynb   # Thin Colab runner (benchmark kvpress + dump Q,K,V)
 ├── src/
 │   ├── colab_dump.py           # Model loading, kvpress eval, Q/K/V hook dumper
+│   ├── kv_native.py            # Zero-dependency ctypes bindings to Rust kernels
 │   └── analyze_kv.py           # Local CPU spectral + rate-distortion (KL & Frobenius) analyzer
+├── rust_core/                  # Zero-dependency Rust crate (FWHT + bit-packed KV kernels)
 ├── data/raw/                   # Ignored .pt dumps from Colab
 └── results/                    # Generated plots and JSON metrics
 ```
 
 ## Quickstart
 
-### 1. Local CPU Verification (Synthetic Tensors)
-Verify the spectral and rate-distortion pipeline locally before touching a GPU:
+### 1. Build the Zero-Dependency Rust Kernels & Run Local Verification
 ```powershell
+cargo test --manifest-path rust_core/Cargo.toml
+cargo build --release --manifest-path rust_core/Cargo.toml
 python src/analyze_kv.py --synthetic
 ```
 

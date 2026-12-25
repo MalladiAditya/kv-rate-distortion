@@ -4,6 +4,7 @@ __pycache__/
 .venv/
 venv/
 .ipynb_checkpoints/
+rust_core/target/
 data/raw/*.pt
 data/raw/*.npz
 data/raw/*.safetensors

@@ -1,0 +1,11 @@
+[package]
+name = "kv_core"
+version = "0.1.0"
+edition = "2021"
+description = "Zero-dependency Rust kernels for O(d log d) Hadamard rotation and bit-packed KV compression"
+
+[lib]
+name = "kv_core"
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]

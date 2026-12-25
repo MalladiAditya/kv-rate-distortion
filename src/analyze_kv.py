@@ -130,6 +130,27 @@ def evaluate_compressors(
             (bpc, _mean_kl_bits(p_true, p_rot), float(torch.linalg.norm(o_true - o_rot).item()) / o_norm)
         )
 
+    # 5. Native Rust O(d log d) Rademacher-FWHT + bit-packed 2-bit / 4-bit kernels
+    try:
+        import kv_native  # sibling module when run as `python src/analyze_kv.py`
+
+        q_fwht = kv_native.rademacher_fwht(q.numpy(), seed=seed)
+        k_fwht = kv_native.rademacher_fwht(k.numpy(), seed=seed)
+        mask = torch.triu(torch.ones((seq_len, seq_len), dtype=torch.bool), diagonal=1)
+        rust_pts = []
+        for bits in (2, 4):
+            packed_k, scales_k = kv_native.pack_rows(k_fwht, bits)
+            logits_np = kv_native.packed_logits(q_fwht, packed_k, scales_k, bits)
+            p_rust = torch.softmax(torch.from_numpy(logits_np).masked_fill(mask, float("-inf")), dim=-1)
+            o_rust = p_rust @ v
+            bpc = bits + 16.0 / head_dim
+            rust_pts.append(
+                (bpc, _mean_kl_bits(p_true, p_rust), float(torch.linalg.norm(o_true - o_rust).item()) / o_norm)
+            )
+        results["rust_fwht"] = rust_pts
+    except (ImportError, FileNotFoundError):
+        pass
+
     return results
 
 
