@@ -4,9 +4,8 @@ from __future__ import annotations
 
 import argparse
 import json
-import math
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
 import torch
 
@@ -46,6 +45,16 @@ def _apply_rope(
     return q_rot, k_rot
 
 
+def _extract_kv_from_cache(cache: Any, layer_idx: int) -> tuple[torch.Tensor, torch.Tensor]:
+    """Extract (K, V) from DynamicCache (transformers 5.x) or legacy tuple cache."""
+    if hasattr(cache, "layers"):
+        layer_cache = cache.layers[layer_idx]
+        return layer_cache.keys.detach().cpu(), layer_cache.values.detach().cpu()
+    if hasattr(cache, "key_cache"):
+        return cache.key_cache[layer_idx].detach().cpu(), cache.value_cache[layer_idx].detach().cpu()
+    return cache[layer_idx][0].detach().cpu(), cache[layer_idx][1].detach().cpu()
+
+
 def run_kvpress_benchmark(
     model_name: str,
     ratios: list[float],
@@ -59,7 +68,7 @@ def run_kvpress_benchmark(
         "kv-press-text-generation",
         model=model_name,
         device_map="auto",
-        torch_dtype="auto",
+        dtype="auto",
     )
 
     tasks = {
@@ -88,22 +97,15 @@ def run_kvpress_benchmark(
     return report
 
 
-def dump_qkv_tensors(
-    model_name: str,
-    out_path: Path,
+def capture_qkv_for_prompts(
+    model: Any,
+    encode_fn: Callable[[str], dict[str, torch.Tensor]],
+    prompts: dict[str, str],
+    model_name: str = "unknown",
     layer_indices: list[int] | None = None,
-) -> Path:
-    """Run one forward pass per prompt and dump post-RoPE (Q, K, V) tensors."""
-    from transformers import AutoModelForCausalLM, AutoTokenizer
-
-    tokenizer = AutoTokenizer.from_pretrained(model_name)
-    model = AutoModelForCausalLM.from_pretrained(
-        model_name,
-        device_map="auto",
-        torch_dtype=torch.float16,
-    )
+) -> dict[str, Any]:
+    """Run forward passes with use_cache=True and return post-norm, post-RoPE (Q, K, V) tensors."""
     model.eval()
-
     layers = model.model.layers
     n_layers = len(layers)
     if layer_indices is None:
@@ -115,11 +117,6 @@ def dump_qkv_tensors(
         model.config, "head_dim", model.config.hidden_size // n_q_heads
     )
 
-    prompts = {
-        "retrieval": RETRIEVAL_CONTEXT + "\nQuestion: " + RETRIEVAL_QUESTION,
-        "arithmetic": ARITHMETIC_CONTEXT + "\nQuestion: " + ARITHMETIC_QUESTION,
-    }
-
     payload: dict[str, Any] = {
         "model": model_name,
         "n_q_heads": n_q_heads,
@@ -129,49 +126,62 @@ def dump_qkv_tensors(
     }
 
     for task_name, text in prompts.items():
-        captured: dict[int, dict[str, torch.Tensor]] = {idx: {} for idx in layer_indices}
+        captured_q: dict[int, torch.Tensor] = {}
+        captured_rope: dict[int, tuple[torch.Tensor, torch.Tensor]] = {}
         handles = []
 
         for idx in layer_indices:
             attn = layers[idx].self_attn
 
-            def make_hook(layer_id: int, proj_name: str):
-                def _hook(_mod, _inp, out):
-                    captured[layer_id][proj_name] = out.detach().cpu()
+            def make_pre_hook(layer_id: int):
+                def _pre_hook(_mod, _args, kwargs):
+                    pos_emb = kwargs.get("position_embeddings")
+                    if pos_emb is not None:
+                        captured_rope[layer_id] = (
+                            pos_emb[0].detach().cpu(),
+                            pos_emb[1].detach().cpu(),
+                        )
 
-                return _hook
+                return _pre_hook
 
-            handles.append(attn.q_proj.register_forward_hook(make_hook(idx, "q")))
-            handles.append(attn.k_proj.register_forward_hook(make_hook(idx, "k")))
-            handles.append(attn.v_proj.register_forward_hook(make_hook(idx, "v")))
+            def make_q_hook(layer_id: int, attn_mod: Any):
+                def _q_hook(_mod, _inp, out):
+                    bsz, slen, _ = out.shape
+                    q = out.view(bsz, slen, -1, head_dim)
+                    # Qwen3 applies RMSNorm on Q per-head before RoPE.
+                    if hasattr(attn_mod, "q_norm"):
+                        q = attn_mod.q_norm(q)
+                    captured_q[layer_id] = q.transpose(1, 2).detach().cpu()
 
-        inputs = tokenizer(text, return_tensors="pt").to(model.device)
+                return _q_hook
+
+            handles.append(attn.register_forward_pre_hook(make_pre_hook(idx), with_kwargs=True))
+            handles.append(attn.q_proj.register_forward_hook(make_q_hook(idx, attn)))
+
+        inputs = {k: v.to(model.device) for k, v in encode_fn(text).items()}
         seq_len = inputs["input_ids"].shape[1]
-        position_ids = torch.arange(seq_len, device=model.device).unsqueeze(0)
 
         try:
             with torch.no_grad():
-                _ = model(**inputs, use_cache=False)
-                dummy = torch.zeros(
-                    (1, seq_len, head_dim),
-                    device=model.device,
-                    dtype=torch.float16,
-                )
-                cos, sin = model.model.rotary_emb(dummy, position_ids)
-                cos_cpu = cos.detach().cpu()
-                sin_cpu = sin.detach().cpu()
+                outputs = model(**inputs, use_cache=True)
         finally:
             for h in handles:
                 h.remove()
 
         task_layers: dict[int, dict[str, torch.Tensor]] = {}
         for idx in layer_indices:
-            q = captured[idx]["q"].view(1, seq_len, n_q_heads, head_dim).transpose(1, 2)
-            k = captured[idx]["k"].view(1, seq_len, n_kv_heads, head_dim).transpose(1, 2)
-            v = captured[idx]["v"].view(1, seq_len, n_kv_heads, head_dim).transpose(1, 2)
-            q_rot, k_rot = _apply_rope(q, k, cos_cpu, sin_cpu)
+            q = captured_q[idx]
+            if idx in captured_rope:
+                cos, sin = captured_rope[idx]
+            else:
+                position_ids = torch.arange(seq_len, device=model.device).unsqueeze(0)
+                dummy = torch.zeros((1, seq_len, head_dim), device=model.device, dtype=q.dtype)
+                cos, sin = model.model.rotary_emb(dummy, position_ids)
+                cos, sin = cos.detach().cpu(), sin.detach().cpu()
 
-            # Expand KV heads if model uses GQA so Q, K, V align per query head.
+            k_rot, v = _extract_kv_from_cache(outputs.past_key_values, idx)
+            q_rot, _ = _apply_rope(q, q[..., :head_dim], cos, sin)
+
             repeat = n_q_heads // n_kv_heads
             if repeat > 1:
                 k_rot = k_rot.repeat_interleave(repeat, dim=1)
@@ -184,6 +194,36 @@ def dump_qkv_tensors(
             }
         payload["layers"][task_name] = task_layers
         print(f"Captured {task_name}: seq_len={seq_len}, layers={layer_indices}")
+
+    return payload
+
+
+def dump_qkv_tensors(
+    model_name: str,
+    out_path: Path,
+    layer_indices: list[int] | None = None,
+) -> Path:
+    """Load model/tokenizer and save post-RoPE (Q, K, V) tensors to disk."""
+    from transformers import AutoModelForCausalLM, AutoTokenizer
+
+    tokenizer = AutoTokenizer.from_pretrained(model_name)
+    model = AutoModelForCausalLM.from_pretrained(
+        model_name,
+        device_map="auto",
+        dtype="auto",
+    )
+
+    prompts = {
+        "retrieval": RETRIEVAL_CONTEXT + "\nQuestion: " + RETRIEVAL_QUESTION,
+        "arithmetic": ARITHMETIC_CONTEXT + "\nQuestion: " + ARITHMETIC_QUESTION,
+    }
+    payload = capture_qkv_for_prompts(
+        model=model,
+        encode_fn=lambda text: tokenizer(text, return_tensors="pt"),
+        prompts=prompts,
+        model_name=model_name,
+        layer_indices=layer_indices,
+    )
 
     out_path.parent.mkdir(parents=True, exist_ok=True)
     torch.save(payload, out_path)
