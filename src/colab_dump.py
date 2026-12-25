@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import sys
 from pathlib import Path
 from typing import Any, Callable
 
@@ -61,6 +62,15 @@ def run_kvpress_benchmark(
     out_json: Path,
 ) -> dict[str, Any]:
     """Evaluate ExpectedAttentionPress across compression ratios on retrieval vs arithmetic."""
+    # Python 3.13 removed stdlib `pipes` (PEP 594), which older `fire` imports for `pipes.quote`.
+    if "pipes" not in sys.modules:
+        try:
+            import pipes  # noqa: F401
+        except ModuleNotFoundError:
+            import shlex
+
+            sys.modules["pipes"] = shlex
+
     from transformers import pipeline
     from kvpress import ExpectedAttentionPress
 
